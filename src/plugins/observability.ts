@@ -25,17 +25,22 @@ export default fp(async (fastify) => {
 
     const elapsedSeconds = Number(elapsedNs) / 1_000_000_000;
 
-    const route = request.routeOptions.url ?? request.url;
+    const route = request.routeOptions.url ?? 'unmatched';
+    const method = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'].includes(
+      request.method,
+    )
+      ? request.method
+      : 'OTHER';
 
     httpRequestsTotal.inc({
-      method: request.method,
+      method,
       route,
       status_code: String(reply.statusCode),
     });
 
     httpRequestDuration.observe(
       {
-        method: request.method,
+        method,
         route,
       },
       elapsedSeconds,
