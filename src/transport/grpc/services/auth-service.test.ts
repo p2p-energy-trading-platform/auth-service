@@ -14,6 +14,7 @@ import type { GetKycSubmissionUseCase } from '../../../features/onboarding/get-k
 import type { CreateKycUploadUrlUseCase } from '../../../features/onboarding/create-kyc-upload-url.js';
 import type { ExtractKycNicOcrUseCase } from '../../../features/onboarding/extract-kyc-nic-ocr.js';
 import type { GetUseCase } from '../../../features/authorization/get-user.js';
+import type { RefreshUseCase } from '../../../features/authentication/refresh.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Code, ConnectError } from '@connectrpc/connect';
 import { create } from '@bufbuild/protobuf';
@@ -31,10 +32,14 @@ import {
   GetKycSubmissionResponseSchema,
   GetUserRequestSchema,
   KycState,
+  LoginRequestSchema,
+  RefreshTokenRequestSchema,
+  RegisterRequestSchema,
 } from '@p2p-energy-trading-platform/typescript-sdk/gen/gridx/auth/v1/auth_pb';
 import { AppError } from '../../../errors/app-error.js';
 import { ErrorCodes } from '../../../errors/codes.js';
 import { createAuthServiceImplementation } from './auth-service.js';
+import { metricsRegistry } from '../../../observability/metrics.js';
 
 const profile = {
   id: 'user-123',
@@ -51,6 +56,7 @@ type MockDependencies = {
   };
   registerUseCase: { execute: ReturnType<typeof vi.fn<RegisterUseCase['execute']>> };
   loginUseCase: { execute: ReturnType<typeof vi.fn<LoginUseCase['execute']>> };
+  refreshUseCase: { execute: ReturnType<typeof vi.fn<RefreshUseCase['execute']>> };
   logoutUseCase: { execute: ReturnType<typeof vi.fn<LogoutUseCase['execute']>> };
   logoutAllUseCase: { execute: ReturnType<typeof vi.fn<LogoutAllUseCase['execute']>> };
   getProfileUseCase: { execute: ReturnType<typeof vi.fn<GetProfileUseCase['execute']>> };
@@ -99,6 +105,9 @@ function createDependencies(): MockDependencies {
     },
     loginUseCase: {
       execute: vi.fn<LoginUseCase['execute']>(),
+    },
+    refreshUseCase: {
+      execute: vi.fn<RefreshUseCase['execute']>(),
     },
     logoutUseCase: {
       execute: vi.fn<LogoutUseCase['execute']>(),
@@ -152,6 +161,86 @@ function createContext(userId?: string) {
 }
 
 describe('AuthService gRPC implementation', () => {
+  it('records login outcomes and duration without exposing request data in metrics', async () => {
+    const deps = createDependencies();
+    deps.loginUseCase.execute.mockResolvedValueOnce({
+      userId: 'user-123',
+      email: 'user@example.com',
+      accessToken: 'secret-access-token',
+      refreshToken: 'secret-refresh-token',
+      expiresIn: 3600,
+    });
+    deps.loginUseCase.execute.mockRejectedValueOnce(new Error('Invalid credentials'));
+
+    const service = createAuthServiceImplementation(deps as never);
+    const request = create(LoginRequestSchema, {
+      email: 'private@example.com',
+      password: 'secret-password',
+    });
+
+    await service.login(request, {} as never);
+    await expect(service.login(request, {} as never)).rejects.toBeInstanceOf(ConnectError);
+
+    const exposition = await metricsRegistry.metrics();
+    expect(exposition).toMatch(
+      /auth_grpc_operations_total\{operation="login",outcome="success"\} [1-9]\d*/,
+    );
+    expect(exposition).toMatch(
+      /auth_grpc_operations_total\{operation="login",outcome="failure"\} [1-9]\d*/,
+    );
+    expect(exposition).toMatch(
+      /auth_grpc_operation_duration_seconds_count\{operation="login"\} [1-9]\d*/,
+    );
+    expect(exposition).not.toContain('private@example.com');
+    expect(exposition).not.toContain('secret-password');
+    expect(exposition).not.toContain('secret-access-token');
+    expect(exposition).not.toContain('secret-refresh-token');
+  });
+
+  it('records failed token refresh operations', async () => {
+    const deps = createDependencies();
+    deps.refreshUseCase.execute.mockRejectedValue(new Error('Invalid refresh token'));
+
+    const service = createAuthServiceImplementation(deps as never);
+    await expect(
+      service.refreshToken(
+        create(RefreshTokenRequestSchema, { refreshToken: 'sensitive-refresh-token' }),
+        {} as never,
+      ),
+    ).rejects.toBeInstanceOf(ConnectError);
+
+    const exposition = await metricsRegistry.metrics();
+    expect(exposition).toMatch(
+      /auth_grpc_operations_total\{operation="refresh_token",outcome="failure"\} [1-9]\d*/,
+    );
+    expect(exposition).not.toContain('sensitive-refresh-token');
+  });
+
+  it('records failed registration operations', async () => {
+    const deps = createDependencies();
+    deps.registerUseCase.execute.mockRejectedValue(new Error('Registration failed'));
+
+    const service = createAuthServiceImplementation(deps as never);
+    await expect(
+      service.register(
+        create(RegisterRequestSchema, {
+          name: 'Private Name',
+          email: 'private@example.com',
+          password: 'secret-password',
+        }),
+        {} as never,
+      ),
+    ).rejects.toBeInstanceOf(ConnectError);
+
+    const exposition = await metricsRegistry.metrics();
+    expect(exposition).toMatch(
+      /auth_grpc_operations_total\{operation="register",outcome="failure"\} [1-9]\d*/,
+    );
+    expect(exposition).not.toContain('Private Name');
+    expect(exposition).not.toContain('private@example.com');
+    expect(exposition).not.toContain('secret-password');
+  });
+
   it.each([KycState.UNSPECIFIED, KycState.PENDING, KycState.VERIFIED, KycState.REJECTED])(
     'returns the user KYC state (%s)',
     async (kycState) => {

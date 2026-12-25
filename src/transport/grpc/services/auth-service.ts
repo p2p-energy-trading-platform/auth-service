@@ -58,6 +58,30 @@ import {
 } from '../../../features/onboarding/kyc-helper.js';
 import type { FastifyBaseLogger } from 'fastify';
 import type { LoginWithGoogleUseCase } from '../../../features/authentication/login-with-google.js';
+import {
+  grpcAuthOperationDuration,
+  grpcAuthOperationsTotal,
+} from '../../../observability/metrics.js';
+
+type MeasuredAuthOperation = 'login' | 'register' | 'refresh_token' | 'login_with_google';
+
+async function measureAuthOperation<T>(
+  operation: MeasuredAuthOperation,
+  callback: () => Promise<T>,
+): Promise<T> {
+  const start = process.hrtime.bigint();
+  let outcome: 'success' | 'failure' = 'failure';
+
+  try {
+    const result = await callback();
+    outcome = 'success';
+    return result;
+  } finally {
+    const durationSeconds = Number(process.hrtime.bigint() - start) / 1_000_000_000;
+    grpcAuthOperationsTotal.inc({ operation, outcome });
+    grpcAuthOperationDuration.observe({ operation }, durationSeconds);
+  }
+}
 
 interface AuthServiceDependencies {
   logger: FastifyBaseLogger;
@@ -88,71 +112,74 @@ export function createAuthServiceImplementation(
   deps: AuthServiceDependencies,
 ): ServiceImpl<typeof AuthService> {
   return {
-    register: async (req, _context) => {
-      try {
-        const user = await deps.registerUseCase.execute({
-          name: req.name,
-          email: req.email,
-          password: req.password,
-        });
+    register: async (req, _context) =>
+      measureAuthOperation('register', async () => {
+        try {
+          const user = await deps.registerUseCase.execute({
+            name: req.name,
+            email: req.email,
+            password: req.password,
+          });
 
-        const loginResult = await deps.loginUseCase.execute({
-          email: req.email,
-          password: req.password,
-        });
+          const loginResult = await deps.loginUseCase.execute({
+            email: req.email,
+            password: req.password,
+          });
 
-        return create(RegisterResponseSchema, {
-          userId: user.id,
-          email: user.email,
-          status: user.status,
-          createdAt: user.createdAt.toISOString(),
-          createdAtTime: timestampFromDate(user.createdAt),
-          accessToken: loginResult.accessToken,
-          refreshToken: loginResult.refreshToken,
-          expiresIn: BigInt(loginResult.expiresIn),
-        });
-      } catch (error) {
-        deps.logger.error({ err: error }, 'Failed to register user in gRPC service');
-        throw toGrpcError(error);
-      }
-    },
+          return create(RegisterResponseSchema, {
+            userId: user.id,
+            email: user.email,
+            status: user.status,
+            createdAt: user.createdAt.toISOString(),
+            createdAtTime: timestampFromDate(user.createdAt),
+            accessToken: loginResult.accessToken,
+            refreshToken: loginResult.refreshToken,
+            expiresIn: BigInt(loginResult.expiresIn),
+          });
+        } catch (error) {
+          deps.logger.error({ err: error }, 'Failed to register user in gRPC service');
+          throw toGrpcError(error);
+        }
+      }),
 
-    login: async (req, _context) => {
-      try {
-        const result = await deps.loginUseCase.execute({
-          email: req.email,
-          password: req.password,
-        });
+    login: async (req, _context) =>
+      measureAuthOperation('login', async () => {
+        try {
+          const result = await deps.loginUseCase.execute({
+            email: req.email,
+            password: req.password,
+          });
 
-        return create(LoginResponseSchema, {
-          userId: result.userId,
-          email: result.email,
-          accessToken: result.accessToken,
-          refreshToken: result.refreshToken,
-          expiresIn: BigInt(result.expiresIn),
-        });
-      } catch (error) {
-        deps.logger.error({ err: error }, 'Failed to login user in gRPC service');
-        throw toGrpcError(error);
-      }
-    },
+          return create(LoginResponseSchema, {
+            userId: result.userId,
+            email: result.email,
+            accessToken: result.accessToken,
+            refreshToken: result.refreshToken,
+            expiresIn: BigInt(result.expiresIn),
+          });
+        } catch (error) {
+          deps.logger.error({ err: error }, 'Failed to login user in gRPC service');
+          throw toGrpcError(error);
+        }
+      }),
 
-    refreshToken: async (req, _context) => {
-      try {
-        const result = await deps.refreshUseCase.execute({
-          refreshToken: req.refreshToken,
-        });
+    refreshToken: async (req, _context) =>
+      measureAuthOperation('refresh_token', async () => {
+        try {
+          const result = await deps.refreshUseCase.execute({
+            refreshToken: req.refreshToken,
+          });
 
-        return create(RefreshTokenResponseSchema, {
-          refreshToken: result.refreshToken,
-          accessToken: result.accessToken,
-          expiresIn: result.expiresIn,
-        });
-      } catch (error) {
-        deps.logger.error({ err: error }, 'Failed to refresh token');
-        throw toGrpcError(error);
-      }
-    },
+          return create(RefreshTokenResponseSchema, {
+            refreshToken: result.refreshToken,
+            accessToken: result.accessToken,
+            expiresIn: result.expiresIn,
+          });
+        } catch (error) {
+          deps.logger.error({ err: error }, 'Failed to refresh token');
+          throw toGrpcError(error);
+        }
+      }),
 
     logout: async (req, _context) => {
       try {
@@ -535,27 +562,28 @@ export function createAuthServiceImplementation(
       }
     },
 
-    loginWithGoogle: async (req, _context) => {
-      try {
-        const result = await deps.loginWithGoogleUseCase.execute({
-          code: req.code,
-          codeVerifier: req.codeVerifier,
-          redirectUri: req.redirectUri,
-          nonce: req.nonce,
-        });
+    loginWithGoogle: async (req, _context) =>
+      measureAuthOperation('login_with_google', async () => {
+        try {
+          const result = await deps.loginWithGoogleUseCase.execute({
+            code: req.code,
+            codeVerifier: req.codeVerifier,
+            redirectUri: req.redirectUri,
+            nonce: req.nonce,
+          });
 
-        return create(LoginWithGoogleResponseSchema, {
-          userId: result.userId,
-          email: result.email,
-          accessToken: result.accessToken,
-          refreshToken: result.refreshToken,
-          expiresIn: BigInt(result.expiresIn),
-          isNewUser: result.isNewUser,
-        });
-      } catch (error) {
-        deps.logger.error({ err: error }, 'Failed to login with Google in gRPC service');
-        throw toGrpcError(error);
-      }
-    },
+          return create(LoginWithGoogleResponseSchema, {
+            userId: result.userId,
+            email: result.email,
+            accessToken: result.accessToken,
+            refreshToken: result.refreshToken,
+            expiresIn: BigInt(result.expiresIn),
+            isNewUser: result.isNewUser,
+          });
+        } catch (error) {
+          deps.logger.error({ err: error }, 'Failed to login with Google in gRPC service');
+          throw toGrpcError(error);
+        }
+      }),
   };
 }

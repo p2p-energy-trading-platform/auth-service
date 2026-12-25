@@ -28,6 +28,7 @@ import type { GetKycSubmissionUseCase } from '../../features/onboarding/get-kyc-
 import type { CreateKycUploadUrlUseCase } from '../../features/onboarding/create-kyc-upload-url.js';
 import type { ExtractKycNicOcrUseCase } from '../../features/onboarding/extract-kyc-nic-ocr.js';
 import type { LoginWithGoogleUseCase } from '../../features/authentication/login-with-google.js';
+import { grpcAuthServiceAvailable } from '../../observability/metrics.js';
 
 export interface GrpcServerDependencies {
   config: AppConfig;
@@ -120,6 +121,7 @@ export class GrpcServer {
     await new Promise<void>((resolve, reject) => {
       this.server?.listen(port, host, () => {
         this.started = true;
+        grpcAuthServiceAvailable.set(1);
 
         resolve();
       });
@@ -136,6 +138,7 @@ export class GrpcServer {
     await new Promise<void>((resolve) => {
       this.server?.close(() => {
         this.started = false;
+        grpcAuthServiceAvailable.set(0);
         resolve();
       });
     });
